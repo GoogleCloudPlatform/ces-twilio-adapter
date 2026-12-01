@@ -16,6 +16,7 @@
 Handles incoming Twilio messages by validating the request, processing the
 message, and sending a reply.
 """
+
 import asyncio
 import logging
 import uuid
@@ -43,6 +44,38 @@ VA_HOSTNAME_MAP = {
     "prod": "ces.googleapis.com",
 }
 
+# Shared HTTP session: keeps connections to CES alive across messages, avoiding
+# a new TCP + TLS handshake per message. Bound to the event loop it was created
+# in (one per gunicorn worker).
+_http_session: aiohttp.ClientSession | None = None
+_http_session_loop: asyncio.AbstractEventLoop | None = None
+
+
+def get_http_session() -> aiohttp.ClientSession:
+    """Returns the shared HTTP session, creating it if needed."""
+    global _http_session, _http_session_loop
+    loop = asyncio.get_running_loop()
+    if _http_session is None or _http_session.closed or _http_session_loop is not loop:
+        _http_session = aiohttp.ClientSession()
+        _http_session_loop = loop
+    return _http_session
+
+
+async def close_http_session() -> None:
+    """Closes the shared HTTP session (on application shutdown)."""
+    global _http_session, _http_session_loop
+    if _http_session is not None and not _http_session.closed:
+        await _http_session.close()
+    _http_session, _http_session_loop = None, None
+
+
+def warm_up_twilio_client(client: Client) -> None:
+    """Loads the Twilio Messages API modules, which the client imports lazily.
+
+    Otherwise the first reply sent by each worker pays for the import (~0.5-1s).
+    """
+    client.messages  # noqa: B018 (attribute access triggers the import)
+
 
 async def _forward_message_to_va(
     session_id: str, agent_id: str, message_body: str, auth_token: str, environment: str
@@ -61,22 +94,22 @@ async def _forward_message_to_va(
 
     logger.info(f"Forwarding message for session {session_id} to VA at {url}")
     try:
-        async with aiohttp.ClientSession() as http_session:
-            async with http_session.post(url, headers=headers, json=body) as response:
-                if response.status == 200:
-                    response_json = await response.json()
-                    logger.info(
-                        f"Successfully forwarded message for session {session_id}. "
-                        f"VA response: {response_json}"
-                    )
-                    return response_json
-                else:
-                    error_text = await response.text()
-                    logger.error(
-                        f"Error forwarding message for session {session_id}. "
-                        f"Status: {response.status}, Response: {error_text}"
-                    )
-                    return None
+        http_session = get_http_session()
+        async with http_session.post(url, headers=headers, json=body) as response:
+            if response.status == 200:
+                response_json = await response.json()
+                logger.info(
+                    f"Successfully forwarded message for session {session_id}. "
+                    f"VA response: {response_json}"
+                )
+                return response_json
+            else:
+                error_text = await response.text()
+                logger.error(
+                    f"Error forwarding message for session {session_id}. "
+                    f"Status: {response.status}, Response: {error_text}"
+                )
+                return None
     except Exception as e:
         logger.error(
             f"Exception while forwarding message for session {session_id}: {e}",
@@ -154,11 +187,7 @@ async def process_incoming_message(
                     environment=environment,
                 )
 
-                if (
-                    va_response
-                    and "outputs" in va_response
-                    and va_response["outputs"]
-                ):
+                if va_response and "outputs" in va_response and va_response["outputs"]:
                     reply_text = va_response["outputs"][0].get("text")
                     if reply_text:
                         logger.info(
