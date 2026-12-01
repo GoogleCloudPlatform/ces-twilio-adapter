@@ -16,6 +16,7 @@
 Handles incoming Twilio messages by validating the request, processing the
 message, and sending a reply.
 """
+
 import asyncio
 import logging
 import uuid
@@ -27,6 +28,12 @@ from twilio.request_validator import RequestValidator
 from twilio.rest import Client
 from twilio.twiml.messaging_response import MessagingResponse
 
+from log_utils import (
+    describe_ces_error,
+    describe_va_response,
+    log_content,
+    mask_phone,
+)
 from phone_number_mapping import get_agent_for_phone_number_async
 from secrets_utils import get_token_from_secret_manager_async
 from twilio_utils import validate_twilio_signature
@@ -60,6 +67,7 @@ async def _forward_message_to_va(
     body = {"inputs": [{"text": message_body}]}
 
     logger.info(f"Forwarding message for session {session_id} to VA at {url}")
+    log_content(logger, "User message for session %s: %r", session_id, message_body)
     try:
         async with aiohttp.ClientSession() as http_session:
             async with http_session.post(url, headers=headers, json=body) as response:
@@ -67,14 +75,27 @@ async def _forward_message_to_va(
                     response_json = await response.json()
                     logger.info(
                         f"Successfully forwarded message for session {session_id}. "
-                        f"VA response: {response_json}"
+                        f"VA response: {describe_va_response(response_json)}"
+                    )
+                    log_content(
+                        logger,
+                        "VA response for session %s: %s",
+                        session_id,
+                        response_json,
                     )
                     return response_json
                 else:
                     error_text = await response.text()
                     logger.error(
                         f"Error forwarding message for session {session_id}. "
-                        f"Status: {response.status}, Response: {error_text}"
+                        f"Status: {response.status}, "
+                        f"Error: {describe_ces_error(error_text)}"
+                    )
+                    log_content(
+                        logger,
+                        "VA error body for session %s: %s",
+                        session_id,
+                        error_text,
                     )
                     return None
     except Exception as e:
@@ -126,7 +147,11 @@ async def process_incoming_message(
     # This ensures the same phone number always produces the same session ID.
     session_id = str(uuid.uuid5(PHONE_NUMBER_NAMESPACE, from_number))
 
-    logger.info(f"Message received for session ID: {session_id}. Forwarding to agent.")
+    logger.info(
+        f"Message received from {mask_phone(from_number)} to {to_number} "
+        f"for session ID: {session_id} ({len(message_body)} chars). "
+        f"Forwarding to agent."
+    )
 
     # Asynchronously forward the message to the virtual agent and send a reply.
     # We do this in a background task so we can immediately return a 200 OK to Twilio.
@@ -154,15 +179,18 @@ async def process_incoming_message(
                     environment=environment,
                 )
 
-                if (
-                    va_response
-                    and "outputs" in va_response
-                    and va_response["outputs"]
-                ):
+                if va_response and "outputs" in va_response and va_response["outputs"]:
                     reply_text = va_response["outputs"][0].get("text")
                     if reply_text:
                         logger.info(
-                            f"Sending reply from VA to {from_number}: '{reply_text}'"
+                            f"Sending reply from VA to {mask_phone(from_number)} "
+                            f"for session {session_id} ({len(reply_text)} chars)."
+                        )
+                        log_content(
+                            logger,
+                            "Reply text for session %s: %r",
+                            session_id,
+                            reply_text,
                         )
                         try:
                             loop = asyncio.get_running_loop()
@@ -172,16 +200,19 @@ async def process_incoming_message(
                                     to=from_number, from_=to_number, body=reply_text
                                 ),
                             )
-                            logger.info(f"Successfully sent reply to {from_number}")
+                            logger.info(
+                                f"Successfully sent reply to {mask_phone(from_number)}"
+                            )
                         except Exception as e:
                             logger.error(
-                                f"Failed to send Twilio SMS to {from_number}: {e}",
+                                f"Failed to send Twilio SMS to "
+                                f"{mask_phone(from_number)}: {e}",
                                 exc_info=True,
                             )
                     else:
                         logger.warning(
                             f"No text found in VA response for session {session_id}: "
-                            f"{va_response}"
+                            f"{describe_va_response(va_response)}"
                         )
                 else:
                     logger.warning(

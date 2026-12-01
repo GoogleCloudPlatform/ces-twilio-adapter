@@ -41,17 +41,18 @@ from twilio.rest import Client
 from twilio.twiml.voice_response import Connect, VoiceResponse
 from websockets.protocol import State as WebsocketProtocolState
 
+from log_utils import configure_logging, log_content
 from message_handler import process_incoming_message
 from phone_number_mapping import get_agent_for_phone_number_async
 from secrets_utils import flush_token_cache, get_token_from_secret_manager_async
 from twilio_utils import validate_twilio_signature
 
-# Configure logging
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
-
 # Load environment variables from .env file
 load_dotenv()
+
+# Configure logging (LOG_LEVEL, LOG_CONVERSATION_CONTENT; see log_utils)
+configure_logging()
+logger = logging.getLogger(__name__)
 
 # --- Constants for Virtual Agent Endpoint Construction ---
 VA_ENDPOINT_TEMPLATES = {
@@ -424,11 +425,7 @@ async def websocket_endpoint(websocket: WebSocket):
 
                         # Send initial welcome event (aligned with ces-genesys-adapter)
                         kickstart_message = {
-                            "realtimeInput": {
-                                "event": {
-                                    "event": "session_start"
-                                }
-                            }
+                            "realtimeInput": {"event": {"event": "session_start"}}
                         }
                         logger.info(
                             f"Sending initial welcome event to virtual agent: "
@@ -440,7 +437,9 @@ async def websocket_endpoint(websocket: WebSocket):
                             f"{kickstart_message}"
                         )
                     else:
-                        logger.warning(f"Malformed start event from Twilio: {data}")
+                        logger.warning(
+                            f"Malformed start event from Twilio (keys: {sorted(data)})"
+                        )
 
                 elif event_type == "media":
                     if "media" in data and "payload" in data["media"]:
@@ -467,7 +466,9 @@ async def websocket_endpoint(websocket: WebSocket):
                         va_input = {"realtimeInput": {"audio": base64_pcm_payload}}
                         await va_ws.send(json.dumps(va_input))
                     else:
-                        logger.warning(f"Malformed media event from Twilio: {data}")
+                        logger.warning(
+                            f"Malformed media event from Twilio (keys: {sorted(data)})"
+                        )
 
                 elif event_type == "stop":
                     logger.info(f"Twilio Stop message: {data}. Closing connections.")
@@ -477,12 +478,13 @@ async def websocket_endpoint(websocket: WebSocket):
                     logger.info(f"Twilio Mark message: {data}")
 
                 elif event_type == "dtmf":
-                    digit = data["dtmf"]["digit"]
-                    logger.info(f"Received DTMF digit: {digit}")
+                    logger.info("Received DTMF digit.")
+                    log_content(logger, "DTMF digit: %s", data["dtmf"]["digit"])
 
                 else:
                     logger.warning(
-                        f"Unknown event type from Twilio: {event_type}, data: {data}"
+                        f"Unknown event type from Twilio: {event_type} "
+                        f"(keys: {sorted(data)})"
                     )
 
         async def forward_va_to_twilio():
@@ -494,7 +496,7 @@ async def websocket_endpoint(websocket: WebSocket):
             )
             while True:
                 va_response = await va_ws.recv()
-                logger.debug(f"<- Received from virtual agent: {va_response}")
+                log_content(logger, "<- Received from virtual agent: %s", va_response)
                 va_data = json.loads(va_response)
                 if "sessionOutput" in va_data:
                     if "audio" in va_data["sessionOutput"]:
@@ -524,8 +526,10 @@ async def websocket_endpoint(websocket: WebSocket):
                         }
                         await websocket.send_text(json.dumps(response_media_message))
                     else:
-                        logger.debug(
-                            f"Invalid or unknown sessionOutput from VA: {va_data}"
+                        log_content(
+                            logger,
+                            "Invalid or unknown sessionOutput from VA: %s",
+                            va_data,
                         )
                 elif "endSession" in va_data:
                     logger.info("VA has ended the session. Closing connections.")
@@ -533,7 +537,9 @@ async def websocket_endpoint(websocket: WebSocket):
                     await websocket.close()
                     break
                 else:
-                    logger.debug(f"Invalid or unknown message from VA: {va_data}")
+                    log_content(
+                        logger, "Invalid or unknown message from VA: %s", va_data
+                    )
 
         # Run both tasks concurrently
         twilio_task = asyncio.create_task(forward_twilio_to_va())

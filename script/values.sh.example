@@ -30,3 +30,10 @@ TWILIO_AUTH_TOKEN_PATH="projects/123456789012/secrets/ces-twilio-auth-token"
 # NUMBERS_COLLECTION_ID="ces-twilio-adapter-mappings"
 # 2. Local JSON file (for development/testing)
 NUMBERS_CONFIG_FILE="number_mappings.json"
+
+# LOGGING (see "Logging & Customer Data" section in README.md)
+# Root log level. Defaults to INFO.
+# LOG_LEVEL=INFO
+# Log conversation content (messages, replies, transcripts, DTMF) at DEBUG
+# level. Development only: NEVER enable in production. Defaults to false.
+# LOG_CONVERSATION_CONTENT=false

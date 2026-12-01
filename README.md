@@ -61,6 +61,10 @@ NUMBERS_COLLECTION_ID="ces-twilio-adapter-mappings"
 # 2. Local JSON file (for development/testing)
 # NUMBERS_CONFIG_FILE="number_mappings.json"
 
+# LOGGING (see "Logging & Customer Data" section)
+# LOG_LEVEL=INFO
+# LOG_CONVERSATION_CONTENT=false  # development only, never in production
+
 # GENERALLY UNCHANGED
 SERVICE_NAME=ces-twilio-adapter
 SERVICE_ACCOUNT=ces-twilio-adapter@${PROJECT_ID}.iam.gserviceaccount.com
@@ -331,6 +335,20 @@ For faster development cycles, you can run the server locally and expose it to t
 5.  **Configure Twilio Webhook:** In your Twilio console, configure your phone number's voice webhook to point to your `ngrok` URL: `https://<YOUR_NGROK_HOSTNAME>/incoming-call`.
 
 You can now call your Twilio number, and the request will be forwarded to your local machine for debugging.
+
+## Logging & Customer Data
+
+Logs are written to stderr and collected by Cloud Logging. By default, they contain no conversation content:
+
+*   **Conversation content** (customer messages, agent replies, raw agent payloads and voice transcripts, DTMF digits) is never logged. Only metadata is logged, e.g. message length or `outputs=2, text_outputs=1, text_chars=143, end_session=False`.
+*   **Customer phone numbers** are always partially masked, e.g. `whatsapp:+33*******78`. Use the session ID and Twilio SIDs (e.g. CallSid) to correlate logs.
+
+| Variable | Default | Description |
+|---|---|---|
+| `LOG_LEVEL` | `INFO` | Root log level (`DEBUG`, `INFO`, `WARNING`, `ERROR`). |
+| `LOG_CONVERSATION_CONTENT` | `false` | If `true`, conversation content is logged at `DEBUG` level (requires `LOG_LEVEL=DEBUG`). **For development / troubleshooting only: never enable it in production.** |
+
+Note that the CES app and Twilio keep their own conversation records and logs (e.g. CES conversation history and its redaction settings, Twilio message logs), which are not controlled by these settings.
 
 ## Important Notes
 
