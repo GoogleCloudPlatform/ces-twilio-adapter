@@ -16,9 +16,10 @@
 Handles incoming Twilio messages by validating the request, processing the
 message, and sending a reply.
 """
+
 import asyncio
+import json
 import logging
-import uuid
 
 import aiohttp
 from fastapi import HTTPException, Request, status
@@ -29,13 +30,10 @@ from twilio.twiml.messaging_response import MessagingResponse
 
 from phone_number_mapping import get_agent_for_phone_number_async
 from secrets_utils import get_token_from_secret_manager_async
+from session_store import conversation_key, get_session_store, new_session_id
 from twilio_utils import validate_twilio_signature
 
 logger = logging.getLogger(__name__)
-
-# A constant namespace for generating session IDs from phone numbers.
-# This ensures that the same phone number always generates the same UUID.
-PHONE_NUMBER_NAMESPACE = uuid.UUID("a9c1512f-4b62-4a01-808c-29d0f8b8f1e1")
 
 # --- Virtual Agent REST API ---
 VA_HOSTNAME_MAP = {
@@ -44,12 +42,39 @@ VA_HOSTNAME_MAP = {
 }
 
 
+class SessionAlreadyEndedError(Exception):
+    """CES rejected the request because the session has already ended."""
+
+
+def _is_session_already_ended(status_code: int, error_text: str) -> bool:
+    """True if a CES error response carries the SESSION_ALREADY_ENDED reason."""
+    if status_code != 400:
+        return False
+    try:
+        details = json.loads(error_text).get("error", {}).get("details", [])
+    except (ValueError, AttributeError):
+        return False
+    return any(
+        isinstance(d, dict) and d.get("reason") == "SESSION_ALREADY_ENDED"
+        for d in details
+    )
+
+
+def _has_end_session(va_response: dict | None) -> bool:
+    """True if the agent ended the session in this turn (e.g. end_session tool)."""
+    return any(
+        "endSession" in output for output in (va_response or {}).get("outputs", [])
+    )
+
+
 async def _forward_message_to_va(
     session_id: str, agent_id: str, message_body: str, auth_token: str, environment: str
 ) -> dict | None:
     """
     Forwards a user's message to the virtual agent via REST API and returns
     the response.
+
+    Raises SessionAlreadyEndedError if CES reports that the session has ended.
     """
     hostname = VA_HOSTNAME_MAP.get(environment, VA_HOSTNAME_MAP["prod"])
     url = f"https://{hostname}/v1beta/{agent_id}/sessions/{session_id}:runSession"
@@ -72,17 +97,94 @@ async def _forward_message_to_va(
                     return response_json
                 else:
                     error_text = await response.text()
+                    if _is_session_already_ended(response.status, error_text):
+                        logger.info(f"Session {session_id} has already ended in CES.")
+                        raise SessionAlreadyEndedError(session_id)
                     logger.error(
                         f"Error forwarding message for session {session_id}. "
                         f"Status: {response.status}, Response: {error_text}"
                     )
                     return None
+    except SessionAlreadyEndedError:
+        raise
     except Exception as e:
         logger.error(
             f"Exception while forwarding message for session {session_id}: {e}",
             exc_info=True,
         )
         return None
+
+
+async def _run_with_session(
+    agent_id: str, from_number: str, **forward_kwargs
+) -> tuple[str, dict | None]:
+    """
+    Sends the message on the conversation's active session and maintains the
+    session lifecycle (see session_store). Returns (session_id, va_response).
+
+    - A new session is started when there is none or the conversation was idle.
+    - If CES reports the session as ended, it is replaced and the message retried.
+    - If the agent ends the session, the conversation is released so the next
+      message starts a new session.
+    - If the session store is unavailable, a one-off session is used so the user
+      still gets a reply.
+    """
+    store = get_session_store()
+    key = conversation_key(agent_id, from_number)
+    try:
+        lease = await store.acquire(key, agent_id)
+        session_id = lease.session_id
+        logger.info(
+            f"Using {'new' if lease.is_new else 'existing'} session {session_id} "
+            f"for message from {from_number}."
+        )
+    except Exception as e:
+        store, session_id = None, new_session_id()
+        logger.error(
+            f"Session store unavailable ({e}); using one-off session {session_id} "
+            f"for message from {from_number}.",
+            exc_info=True,
+        )
+
+    try:
+        va_response = await _forward_message_to_va(
+            session_id=session_id, agent_id=agent_id, **forward_kwargs
+        )
+    except SessionAlreadyEndedError:
+        try:
+            session_id = (
+                await store.replace(key, agent_id, session_id)
+                if store
+                else new_session_id()
+            )
+        except Exception as e:
+            session_id = new_session_id()
+            logger.error(
+                f"Failed to replace ended session in the store ({e}); using one-off "
+                f"session {session_id}.",
+                exc_info=True,
+            )
+        logger.info(f"Retrying message from {from_number} on new session {session_id}.")
+        try:
+            va_response = await _forward_message_to_va(
+                session_id=session_id, agent_id=agent_id, **forward_kwargs
+            )
+        except SessionAlreadyEndedError:
+            logger.error(f"New session {session_id} was reported as ended; giving up.")
+            return session_id, None
+
+    if store and _has_end_session(va_response):
+        logger.info(
+            f"Agent ended session {session_id}; the next message from {from_number} "
+            f"will start a new session."
+        )
+        try:
+            await store.release(key, session_id)
+        except Exception as e:
+            # Not fatal: the next message recovers via SESSION_ALREADY_ENDED.
+            logger.warning(f"Failed to release session {session_id}: {e}")
+
+    return session_id, va_response
 
 
 async def process_incoming_message(
@@ -122,11 +224,7 @@ async def process_incoming_message(
             detail="'Body' parameter is missing.",
         )
 
-    # Generate a deterministic session ID from the sender's phone number.
-    # This ensures the same phone number always produces the same session ID.
-    session_id = str(uuid.uuid5(PHONE_NUMBER_NAMESPACE, from_number))
-
-    logger.info(f"Message received for session ID: {session_id}. Forwarding to agent.")
+    logger.info(f"Message received from {from_number} to {to_number}. Forwarding.")
 
     # Asynchronously forward the message to the virtual agent and send a reply.
     # We do this in a background task so we can immediately return a 200 OK to Twilio.
@@ -146,19 +244,15 @@ async def process_incoming_message(
 
             async def forward_and_reply():
                 """Forwards message to VA and sends reply back to user."""
-                va_response = await _forward_message_to_va(
-                    session_id=session_id,
+                session_id, va_response = await _run_with_session(
                     agent_id=agent_id,
+                    from_number=from_number,
                     message_body=message_body,
                     auth_token=auth_token,
                     environment=environment,
                 )
 
-                if (
-                    va_response
-                    and "outputs" in va_response
-                    and va_response["outputs"]
-                ):
+                if va_response and "outputs" in va_response and va_response["outputs"]:
                     reply_text = va_response["outputs"][0].get("text")
                     if reply_text:
                         logger.info(
@@ -191,7 +285,7 @@ async def process_incoming_message(
             asyncio.create_task(forward_and_reply())
     except Exception as e:
         logger.error(
-            f"Failed to create task to forward message for session {session_id}: {e}",
+            f"Failed to create task to forward message from {from_number}: {e}",
             exc_info=True,
         )
 
