@@ -16,6 +16,7 @@
 Handles incoming Twilio messages by validating the request, processing the
 message, and sending a reply.
 """
+
 import asyncio
 import logging
 import uuid
@@ -45,11 +46,17 @@ VA_HOSTNAME_MAP = {
 
 
 async def _forward_message_to_va(
-    session_id: str, agent_id: str, message_body: str, auth_token: str, environment: str
+    session_id: str,
+    agent_id: str,
+    message_body: str,
+    auth_token: str,
+    environment: str,
+    deployment_id: str | None = None,
 ) -> dict | None:
     """
     Forwards a user's message to the virtual agent via REST API and returns
-    the response.
+    the response. If provided, `deployment_id` selects the app deployment
+    (and thus app version and channel profile) that serves the session.
     """
     hostname = VA_HOSTNAME_MAP.get(environment, VA_HOSTNAME_MAP["prod"])
     url = f"https://{hostname}/v1beta/{agent_id}/sessions/{session_id}:runSession"
@@ -57,7 +64,13 @@ async def _forward_message_to_va(
         "Authorization": f"Bearer {auth_token}",
         "Content-Type": "application/json",
     }
-    body = {"inputs": [{"text": message_body}]}
+    body: dict = {"inputs": [{"text": message_body}]}
+    if deployment_id:
+        # Same session config as the voice path (see main.get_config_message).
+        body["config"] = {
+            "session": f"{agent_id}/sessions/{session_id}",
+            "deployment": deployment_id,
+        }
 
     logger.info(f"Forwarding message for session {session_id} to VA at {url}")
     try:
@@ -142,6 +155,7 @@ async def process_incoming_message(
         else:
             agent_id = agent_config["agent_id"]
             environment = agent_config.get("environment", "prod")
+            deployment_id = agent_config.get("deployment_id")
             auth_token = await get_token_from_secret_manager_async()
 
             async def forward_and_reply():
@@ -152,14 +166,18 @@ async def process_incoming_message(
                     message_body=message_body,
                     auth_token=auth_token,
                     environment=environment,
+                    deployment_id=deployment_id,
                 )
 
-                if (
-                    va_response
-                    and "outputs" in va_response
-                    and va_response["outputs"]
-                ):
-                    reply_text = va_response["outputs"][0].get("text")
+                if va_response and "outputs" in va_response and va_response["outputs"]:
+                    reply_text = next(
+                        (
+                            output["text"]
+                            for output in va_response["outputs"]
+                            if output.get("text")
+                        ),
+                        None,
+                    )
                     if reply_text:
                         logger.info(
                             f"Sending reply from VA to {from_number}: '{reply_text}'"

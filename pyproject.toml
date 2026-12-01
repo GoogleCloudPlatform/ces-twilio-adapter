@@ -9,6 +9,8 @@ dev = [
     "black",
     "isort",
     "flake8",
+    "pytest",
+    "pytest-asyncio",
 ]
 
 # --- Keep your existing tool configurations below ---
@@ -19,3 +21,6 @@ target-version = ['py312']
 [tool.isort]
 profile = "black"
 line_length = 88
+
+[tool.pytest.ini_options]
+asyncio_default_fixture_loop_scope = "function"
