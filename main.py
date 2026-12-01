@@ -45,6 +45,12 @@ from message_handler import process_incoming_message
 from phone_number_mapping import get_agent_for_phone_number_async
 from secrets_utils import flush_token_cache, get_token_from_secret_manager_async
 from twilio_utils import validate_twilio_signature
+from voice_utils import (
+    build_audio_configs,
+    build_clear_message,
+    get_noise_suppression_level,
+    is_barge_in,
+)
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
@@ -84,6 +90,9 @@ AGENT_AUDIO_SAMPLING_RATE = 16000
 AGENT_AUDIO_ENCODING = "LINEAR16"
 TWILIO_AUDIO_SAMPLING_RATE = 8000
 TWILIO_AUDIO_ENCODING = "MULAW"
+# NOISE_SUPPRESSION_LEVEL: low | moderate (default) | high | very_high | off
+NOISE_SUPPRESSION_LEVEL = get_noise_suppression_level()
+logger.info(f"Voice noise suppression level: {NOISE_SUPPRESSION_LEVEL or 'off'}")
 
 # Initialize the app
 app = FastAPI()
@@ -141,14 +150,11 @@ def get_config_message(session_id: str, deployment_id: str | None = None) -> dic
     config_message = {
         "config": {
             "session": session_id,
-            "inputAudioConfig": {
-                "audioEncoding": AGENT_AUDIO_ENCODING,
-                "sampleRateHertz": AGENT_AUDIO_SAMPLING_RATE,
-            },
-            "outputAudioConfig": {
-                "audioEncoding": AGENT_AUDIO_ENCODING,
-                "sampleRateHertz": AGENT_AUDIO_SAMPLING_RATE,
-            },
+            **build_audio_configs(
+                AGENT_AUDIO_ENCODING,
+                AGENT_AUDIO_SAMPLING_RATE,
+                NOISE_SUPPRESSION_LEVEL,
+            ),
         }
     }
     if deployment_id:
@@ -424,11 +430,7 @@ async def websocket_endpoint(websocket: WebSocket):
 
                         # Send initial welcome event (aligned with ces-genesys-adapter)
                         kickstart_message = {
-                            "realtimeInput": {
-                                "event": {
-                                    "event": "session_start"
-                                }
-                            }
+                            "realtimeInput": {"event": {"event": "session_start"}}
                         }
                         logger.info(
                             f"Sending initial welcome event to virtual agent: "
@@ -527,6 +529,29 @@ async def websocket_endpoint(websocket: WebSocket):
                         logger.debug(
                             f"Invalid or unknown sessionOutput from VA: {va_data}"
                         )
+                elif "interruptionSignal" in va_data:
+                    # The agent's audio was interrupted (user barge-in or a new
+                    # agent response): drop the audio Twilio has buffered so the
+                    # caller stops hearing the interrupted response immediately.
+                    barge_in = is_barge_in(va_data["interruptionSignal"])
+                    if stream_sid:
+                        logger.info(
+                            f"VA interruption (barge_in={barge_in}). "
+                            f"Clearing Twilio outbound audio buffer."
+                        )
+                        await websocket.send_text(
+                            json.dumps(build_clear_message(stream_sid))
+                        )
+                    else:
+                        logger.warning(
+                            f"VA interruption (barge_in={barge_in}) before "
+                            f"stream_sid is known. Nothing to clear."
+                        )
+                elif "recognitionResult" in va_data:
+                    logger.debug(
+                        "<- User transcript: %s",
+                        va_data["recognitionResult"].get("transcript", ""),
+                    )
                 elif "endSession" in va_data:
                     logger.info("VA has ended the session. Closing connections.")
                     await va_ws.close()

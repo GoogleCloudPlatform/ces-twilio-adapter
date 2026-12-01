@@ -61,6 +61,9 @@ NUMBERS_COLLECTION_ID="ces-twilio-adapter-mappings"
 # 2. Local JSON file (for development/testing)
 # NUMBERS_CONFIG_FILE="number_mappings.json"
 
+# VOICE (see "Voice Audio" section)
+# NOISE_SUPPRESSION_LEVEL=moderate
+
 # GENERALLY UNCHANGED
 SERVICE_NAME=ces-twilio-adapter
 SERVICE_ACCOUNT=ces-twilio-adapter@${PROJECT_ID}.iam.gserviceaccount.com
@@ -331,6 +334,16 @@ For faster development cycles, you can run the server locally and expose it to t
 5.  **Configure Twilio Webhook:** In your Twilio console, configure your phone number's voice webhook to point to your `ngrok` URL: `https://<YOUR_NGROK_HOSTNAME>/incoming-call`.
 
 You can now call your Twilio number, and the request will be forwarded to your local machine for debugging.
+
+## Voice Audio
+
+*   **Noise suppression:** CES applies noise suppression to the caller audio. This improves speech recognition and reduces false barge-ins on noisy calls.
+
+    | Variable | Default | Description |
+    |---|---|---|
+    | `NOISE_SUPPRESSION_LEVEL` | `moderate` | `low`, `moderate`, `high`, `very_high` or `off`. Invalid values disable noise suppression (a warning is logged). |
+
+*   **Barge-in:** when the caller interrupts the agent, CES sends an `interruptionSignal`. The adapter then sends a Twilio [`clear`](https://www.twilio.com/docs/voice/media-streams/websocket-messages#send-a-clear-message) message, which discards the agent audio already buffered by Twilio, so the agent stops talking immediately. Barge-in itself is configured in the CES app (`BargeInConfig` / the channel profile's `disable_barge_in_control`).
 
 ## Important Notes
 

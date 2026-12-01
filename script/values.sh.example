@@ -30,3 +30,8 @@ TWILIO_AUTH_TOKEN_PATH="projects/123456789012/secrets/ces-twilio-auth-token"
 # NUMBERS_COLLECTION_ID="ces-twilio-adapter-mappings"
 # 2. Local JSON file (for development/testing)
 NUMBERS_CONFIG_FILE="number_mappings.json"
+
+# VOICE (see "Voice Audio" section in README.md)
+# Noise suppression applied by CES to the caller audio: low, moderate, high,
+# very_high or off. Defaults to moderate.
+# NOISE_SUPPRESSION_LEVEL=moderate
