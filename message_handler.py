@@ -29,7 +29,7 @@ from twilio.rest import Client
 from twilio.twiml.messaging_response import MessagingResponse
 
 from phone_number_mapping import get_agent_for_phone_number_async
-from secrets_utils import get_token_from_secret_manager_async
+from secrets_utils import get_virtual_agent_token_async
 from session_store import conversation_key, get_session_store, new_session_id
 from twilio_utils import validate_twilio_signature
 
@@ -40,6 +40,38 @@ VA_HOSTNAME_MAP = {
     "dev": "autopush-ces.sandbox.googleapis.com",
     "prod": "ces.googleapis.com",
 }
+
+# Shared HTTP session: keeps connections to CES alive across messages, avoiding
+# a new TCP + TLS handshake per message. Bound to the event loop it was created
+# in (one per gunicorn worker).
+_http_session: aiohttp.ClientSession | None = None
+_http_session_loop: asyncio.AbstractEventLoop | None = None
+
+
+def get_http_session() -> aiohttp.ClientSession:
+    """Returns the shared HTTP session, creating it if needed."""
+    global _http_session, _http_session_loop
+    loop = asyncio.get_running_loop()
+    if _http_session is None or _http_session.closed or _http_session_loop is not loop:
+        _http_session = aiohttp.ClientSession()
+        _http_session_loop = loop
+    return _http_session
+
+
+async def close_http_session() -> None:
+    """Closes the shared HTTP session (on application shutdown)."""
+    global _http_session, _http_session_loop
+    if _http_session is not None and not _http_session.closed:
+        await _http_session.close()
+    _http_session, _http_session_loop = None, None
+
+
+def warm_up_twilio_client(client: Client) -> None:
+    """Loads the Twilio Messages API modules, which the client imports lazily.
+
+    Otherwise the first reply sent by each worker pays for the import (~0.5-1s).
+    """
+    client.messages  # noqa: B018 (attribute access triggers the import)
 
 
 class SessionAlreadyEndedError(Exception):
@@ -68,11 +100,17 @@ def _has_end_session(va_response: dict | None) -> bool:
 
 
 async def _forward_message_to_va(
-    session_id: str, agent_id: str, message_body: str, auth_token: str, environment: str
+    session_id: str,
+    agent_id: str,
+    message_body: str,
+    auth_token: str,
+    environment: str,
+    deployment_id: str | None = None,
 ) -> dict | None:
     """
     Forwards a user's message to the virtual agent via REST API and returns
-    the response.
+    the response. If provided, `deployment_id` selects the app deployment
+    (and thus app version and channel profile) that serves the session.
 
     Raises SessionAlreadyEndedError if CES reports that the session has ended.
     """
@@ -82,29 +120,35 @@ async def _forward_message_to_va(
         "Authorization": f"Bearer {auth_token}",
         "Content-Type": "application/json",
     }
-    body = {"inputs": [{"text": message_body}]}
+    body: dict = {"inputs": [{"text": message_body}]}
+    if deployment_id:
+        # Same session config as the voice path (see main.get_config_message).
+        body["config"] = {
+            "session": f"{agent_id}/sessions/{session_id}",
+            "deployment": deployment_id,
+        }
 
     logger.info(f"Forwarding message for session {session_id} to VA at {url}")
     try:
-        async with aiohttp.ClientSession() as http_session:
-            async with http_session.post(url, headers=headers, json=body) as response:
-                if response.status == 200:
-                    response_json = await response.json()
-                    logger.info(
-                        f"Successfully forwarded message for session {session_id}. "
-                        f"VA response: {response_json}"
-                    )
-                    return response_json
-                else:
-                    error_text = await response.text()
-                    if _is_session_already_ended(response.status, error_text):
-                        logger.info(f"Session {session_id} has already ended in CES.")
-                        raise SessionAlreadyEndedError(session_id)
-                    logger.error(
-                        f"Error forwarding message for session {session_id}. "
-                        f"Status: {response.status}, Response: {error_text}"
-                    )
-                    return None
+        http_session = get_http_session()
+        async with http_session.post(url, headers=headers, json=body) as response:
+            if response.status == 200:
+                response_json = await response.json()
+                logger.info(
+                    f"Successfully forwarded message for session {session_id}. "
+                    f"VA response: {response_json}"
+                )
+                return response_json
+            else:
+                error_text = await response.text()
+                if _is_session_already_ended(response.status, error_text):
+                    logger.info(f"Session {session_id} has already ended in CES.")
+                    raise SessionAlreadyEndedError(session_id)
+                logger.error(
+                    f"Error forwarding message for session {session_id}. "
+                    f"Status: {response.status}, Response: {error_text}"
+                )
+                return None
     except SessionAlreadyEndedError:
         raise
     except Exception as e:
@@ -240,7 +284,8 @@ async def process_incoming_message(
         else:
             agent_id = agent_config["agent_id"]
             environment = agent_config.get("environment", "prod")
-            auth_token = await get_token_from_secret_manager_async()
+            deployment_id = agent_config.get("deployment_id")
+            auth_token = await get_virtual_agent_token_async()
 
             async def forward_and_reply():
                 """Forwards message to VA and sends reply back to user."""
@@ -250,10 +295,18 @@ async def process_incoming_message(
                     message_body=message_body,
                     auth_token=auth_token,
                     environment=environment,
+                    deployment_id=deployment_id,
                 )
 
                 if va_response and "outputs" in va_response and va_response["outputs"]:
-                    reply_text = va_response["outputs"][0].get("text")
+                    reply_text = next(
+                        (
+                            output["text"]
+                            for output in va_response["outputs"]
+                            if output.get("text")
+                        ),
+                        None,
+                    )
                     if reply_text:
                         logger.info(
                             f"Sending reply from VA to {from_number}: '{reply_text}'"
