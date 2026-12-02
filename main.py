@@ -49,6 +49,12 @@ from phone_number_mapping import get_agent_for_phone_number_async
 from secrets_utils import flush_token_cache, get_virtual_agent_token_async
 from session_store import get_session_store
 from twilio_utils import validate_twilio_signature
+from voice_utils import (
+    build_audio_configs,
+    build_clear_message,
+    get_noise_suppression_level,
+    is_barge_in,
+)
 
 # Load environment variables from .env file
 load_dotenv()
@@ -88,6 +94,9 @@ client = Client(TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN)
 # Requesting 8000 Hz MULAW from CES enables native server-side resampling and G.712 filtering.
 AUDIO_SAMPLING_RATE = 8000
 AUDIO_ENCODING = "MULAW"
+# NOISE_SUPPRESSION_LEVEL: low | moderate (default) | high | very_high | off
+NOISE_SUPPRESSION_LEVEL = get_noise_suppression_level()
+logger.info(f"Voice noise suppression level: {NOISE_SUPPRESSION_LEVEL or 'off'}")
 
 
 @asynccontextmanager
@@ -105,7 +114,6 @@ async def lifespan(_app: FastAPI):
         yield
     finally:
         await close_http_session()
-
 
 # Initialize the app
 app = FastAPI(lifespan=lifespan)
@@ -163,14 +171,11 @@ def get_config_message(session_id: str, deployment_id: str | None = None) -> dic
     config_message = {
         "config": {
             "session": session_id,
-            "inputAudioConfig": {
-                "audioEncoding": AUDIO_ENCODING,
-                "sampleRateHertz": AUDIO_SAMPLING_RATE,
-            },
-            "outputAudioConfig": {
-                "audioEncoding": AUDIO_ENCODING,
-                "sampleRateHertz": AUDIO_SAMPLING_RATE,
-            },
+            **build_audio_configs(
+                AUDIO_ENCODING,
+                AUDIO_SAMPLING_RATE,
+                NOISE_SUPPRESSION_LEVEL,
+            ),
         }
     }
     if deployment_id:
@@ -487,6 +492,30 @@ async def websocket_endpoint(websocket: WebSocket):
                             "Invalid or unknown sessionOutput from VA: %s",
                             va_data,
                         )
+                elif "interruptionSignal" in va_data:
+                    # The agent's audio was interrupted (user barge-in or a new
+                    # agent response): drop the audio Twilio has buffered so the
+                    # caller stops hearing the interrupted response immediately.
+                    barge_in = is_barge_in(va_data["interruptionSignal"])
+                    if stream_sid:
+                        logger.info(
+                            f"VA interruption (barge_in={barge_in}). "
+                            f"Clearing Twilio outbound audio buffer."
+                        )
+                        await websocket.send_text(
+                            json.dumps(build_clear_message(stream_sid))
+                        )
+                    else:
+                        logger.warning(
+                            f"VA interruption (barge_in={barge_in}) before "
+                            f"stream_sid is known. Nothing to clear."
+                        )
+                elif "recognitionResult" in va_data:
+                    log_content(
+                        logger,
+                        "<- User transcript: %s",
+                        va_data["recognitionResult"].get("transcript", ""),
+                    )
                 elif "endSession" in va_data:
                     logger.info("VA has ended the session. Closing connections.")
                     await va_ws.close()

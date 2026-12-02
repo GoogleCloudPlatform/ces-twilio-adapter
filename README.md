@@ -69,6 +69,9 @@ SESSIONS_COLLECTION_ID="ces-twilio-adapter-sessions"
 # LOG_LEVEL=INFO
 # LOG_CONVERSATION_CONTENT=false  # development only, never in production
 
+# VOICE (see "Voice Audio" section)
+# NOISE_SUPPRESSION_LEVEL=moderate
+
 # GENERALLY UNCHANGED
 SERVICE_NAME=ces-twilio-adapter
 SERVICE_ACCOUNT=ces-twilio-adapter@${PROJECT_ID}.iam.gserviceaccount.com
@@ -376,6 +379,16 @@ Logs are written to stderr and collected by Cloud Logging. By default, they cont
 | `LOG_CONVERSATION_CONTENT` | `false` | If `true`, conversation content is logged at `DEBUG` level (requires `LOG_LEVEL=DEBUG`). **For development / troubleshooting only: never enable it in production.** |
 
 Note that the CES app and Twilio keep their own conversation records and logs (e.g. CES conversation history and its redaction settings, Twilio message logs), which are not controlled by these settings.
+
+## Voice Audio
+
+*   **Noise suppression:** CES applies noise suppression to the caller audio. This improves speech recognition and reduces false barge-ins on noisy calls.
+
+    | Variable | Default | Description |
+    |---|---|---|
+    | `NOISE_SUPPRESSION_LEVEL` | `moderate` | `low`, `moderate`, `high`, `very_high` or `off`. Invalid values disable noise suppression (a warning is logged). |
+
+*   **Barge-in:** when the caller interrupts the agent, CES sends an `interruptionSignal`. The adapter then sends a Twilio [`clear`](https://www.twilio.com/docs/voice/media-streams/websocket-messages#send-a-clear-message) message, which discards the agent audio already buffered by Twilio, so the agent stops talking immediately. Barge-in itself is configured in the CES app (`BargeInConfig` / the channel profile's `disable_barge_in_control`).
 
 ## Important Notes
 

@@ -45,3 +45,8 @@ SESSIONS_COLLECTION_ID="ces-twilio-adapter-sessions"
 # Log conversation content (messages, replies, transcripts, DTMF) at DEBUG
 # level. Development only: NEVER enable in production. Defaults to false.
 # LOG_CONVERSATION_CONTENT=false
+
+# VOICE (see "Voice Audio" section in README.md)
+# Noise suppression applied by CES to the caller audio: low, moderate, high,
+# very_high or off. Defaults to moderate.
+# NOISE_SUPPRESSION_LEVEL=moderate
