@@ -135,9 +135,7 @@ async def test_process_incoming_message_picks_first_text_and_passes_deployment(
     monkeypatch.setattr(
         message_handler, "get_agent_for_phone_number_async", fake_agent_lookup
     )
-    monkeypatch.setattr(
-        message_handler, "get_token_from_secret_manager_async", fake_token
-    )
+    monkeypatch.setattr(message_handler, "get_virtual_agent_token_async", fake_token)
 
     client = _FakeTwilioClient()
     request = _FakeRequest({"From": FROM, "To": TO, "Body": "Hello"})
