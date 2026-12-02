@@ -30,3 +30,11 @@ TWILIO_AUTH_TOKEN_PATH="projects/123456789012/secrets/ces-twilio-auth-token"
 # NUMBERS_COLLECTION_ID="ces-twilio-adapter-mappings"
 # 2. Local JSON file (for development/testing)
 NUMBERS_CONFIG_FILE="number_mappings.json"
+
+# MESSAGING SESSION STORE (see "Messaging Sessions" section in README.md)
+# Firestore collection holding the active agent session of each messaging
+# conversation. Required in production; created automatically on first write.
+SESSIONS_COLLECTION_ID="ces-twilio-adapter-sessions"
+# Start a new agent session after this many seconds without a message.
+# Max 3600: CES drops session context after 60 minutes. Defaults to 3300.
+# SESSION_IDLE_TIMEOUT_SECONDS=3300

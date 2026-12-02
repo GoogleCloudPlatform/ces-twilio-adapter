@@ -46,6 +46,7 @@ from message_handler import (
 )
 from phone_number_mapping import get_agent_for_phone_number_async
 from secrets_utils import flush_token_cache, get_virtual_agent_token_async
+from session_store import get_session_store
 from twilio_utils import validate_twilio_signature
 
 # Configure logging
@@ -90,9 +91,15 @@ AUDIO_ENCODING = "MULAW"
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    """Opens backend connections so the first message does not pay for them."""
+    """Warms up backend connections so the first message does not pay for them."""
     get_http_session()
     warm_up_twilio_client(client)
+    try:
+        await get_session_store().warm_up()
+        logger.info("Session store warmed up.")
+    except Exception as e:
+        # Not fatal: the store connects lazily on the first message.
+        logger.warning(f"Session store warm-up failed: {e}")
     try:
         yield
     finally:
