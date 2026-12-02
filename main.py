@@ -13,14 +13,12 @@
 # limitations under the License.
 
 import asyncio
-import audioop
-import base64
 import json
 import logging
 import os
 import uuid
+from contextlib import asynccontextmanager
 
-import google.auth
 import websockets
 from dotenv import load_dotenv
 from fastapi import (
@@ -32,7 +30,6 @@ from fastapi import (
     status,
 )
 from fastapi.responses import HTMLResponse
-from google.auth.transport import requests as google_auth_requests
 from starlette.websockets import WebSocketState
 from twilio.request_validator import RequestValidator
 from twilio.rest import Client
@@ -41,9 +38,16 @@ from twilio.rest import Client
 from twilio.twiml.voice_response import Connect, VoiceResponse
 from websockets.protocol import State as WebsocketProtocolState
 
-from message_handler import process_incoming_message
+from log_utils import configure_logging, log_content
+from message_handler import (
+    close_http_session,
+    get_http_session,
+    process_incoming_message,
+    warm_up_twilio_client,
+)
 from phone_number_mapping import get_agent_for_phone_number_async
-from secrets_utils import flush_token_cache, get_token_from_secret_manager_async
+from secrets_utils import flush_token_cache, get_virtual_agent_token_async
+from session_store import get_session_store
 from twilio_utils import validate_twilio_signature
 from voice_utils import (
     build_audio_configs,
@@ -52,12 +56,12 @@ from voice_utils import (
     is_barge_in,
 )
 
-# Configure logging
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
-
 # Load environment variables from .env file
 load_dotenv()
+
+# Configure logging (LOG_LEVEL, LOG_CONVERSATION_CONTENT; see log_utils)
+configure_logging()
+logger = logging.getLogger(__name__)
 
 # --- Constants for Virtual Agent Endpoint Construction ---
 VA_ENDPOINT_TEMPLATES = {
@@ -86,16 +90,33 @@ validator = RequestValidator(TWILIO_AUTH_TOKEN)
 client = Client(TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN)
 
 # Audio configs
-AGENT_AUDIO_SAMPLING_RATE = 16000
-AGENT_AUDIO_ENCODING = "LINEAR16"
-TWILIO_AUDIO_SAMPLING_RATE = 8000
-TWILIO_AUDIO_ENCODING = "MULAW"
+# Twilio natively sends and expects 8kHz MULAW (G.711u) audio.
+# Requesting 8000 Hz MULAW from CES enables native server-side resampling and G.712 filtering.
+AUDIO_SAMPLING_RATE = 8000
+AUDIO_ENCODING = "MULAW"
 # NOISE_SUPPRESSION_LEVEL: low | moderate (default) | high | very_high | off
 NOISE_SUPPRESSION_LEVEL = get_noise_suppression_level()
 logger.info(f"Voice noise suppression level: {NOISE_SUPPRESSION_LEVEL or 'off'}")
 
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    """Warms up backend connections so the first message does not pay for them."""
+    get_http_session()
+    warm_up_twilio_client(client)
+    try:
+        await get_session_store().warm_up()
+        logger.info("Session store warmed up.")
+    except Exception as e:
+        # Not fatal: the store connects lazily on the first message.
+        logger.warning(f"Session store warm-up failed: {e}")
+    try:
+        yield
+    finally:
+        await close_http_session()
+
 # Initialize the app
-app = FastAPI()
+app = FastAPI(lifespan=lifespan)
 
 
 def build_virtual_agent_endpoint(
@@ -151,8 +172,8 @@ def get_config_message(session_id: str, deployment_id: str | None = None) -> dic
         "config": {
             "session": session_id,
             **build_audio_configs(
-                AGENT_AUDIO_ENCODING,
-                AGENT_AUDIO_SAMPLING_RATE,
+                AUDIO_ENCODING,
+                AUDIO_SAMPLING_RATE,
                 NOISE_SUPPRESSION_LEVEL,
             ),
         }
@@ -160,12 +181,6 @@ def get_config_message(session_id: str, deployment_id: str | None = None) -> dic
     if deployment_id:
         config_message["config"]["deployment"] = deployment_id
     return config_message
-
-
-# @app.on_event("startup")
-# async def startup_event():
-#     # placeholder: use this for any application startup logic
-#     pass
 
 
 # This endpoint handles incoming calls from Twilio
@@ -291,8 +306,6 @@ async def websocket_endpoint(websocket: WebSocket):
     va_ws = None
     session_id = None
     project_id = None
-    ratecv_state_to_va = None
-    ratecv_state_to_twilio = None
     stream_sid = None
     try:
         # --- Authentication ---
@@ -301,50 +314,19 @@ async def websocket_endpoint(websocket: WebSocket):
         # AUTH_TOKEN_SECRET_PATH environment variable to fetch a token from
         # Secret Manager. If this override is used, you are responsible for
         # ensuring the token in Secret Manager is valid and refreshed periodically.
-        auth_token_secret_path = os.getenv("AUTH_TOKEN_SECRET_PATH")
-        virtual_agent_token = ""
-
-        if auth_token_secret_path:
-            # Method 2: Explicit override via Secret Manager
-            logger.info(
-                "AUTH_TOKEN_SECRET_PATH is set. "
-                "Fetching OAuth2 token from Secret Manager as an override."
+        try:
+            virtual_agent_token = await get_virtual_agent_token_async()
+        except Exception as e:
+            logger.error(f"Failed to get virtual agent auth token: {e}", exc_info=True)
+            await websocket.close(
+                code=1011,
+                reason="Internal server error: could not retrieve auth token.",
             )
-            try:
-                virtual_agent_token = await get_token_from_secret_manager_async()
-            except Exception as e:
-                logger.error(
-                    f"Failed to get auth token from Secret Manager: {e}", exc_info=True
-                )
-                await websocket.close(
-                    code=1011,
-                    reason="Internal server error: could not retrieve auth token.",
-                )
-                return
-        else:
-            # Method 1: Default to Application Default Credentials (ADC)
-            logger.info("Using Application Default Credentials to get access token.")
-            try:
-                creds, _ = google.auth.default()
-                auth_req = google_auth_requests.Request()
-                creds.refresh(auth_req)  # Ensure the token is valid
-                virtual_agent_token = creds.token
-            except Exception as e:
-                logger.error(
-                    f"Failed to get access token from Application Default Credentials: "
-                    f"{e}",
-                    exc_info=True,
-                )
-                await websocket.close(
-                    code=1011,
-                    reason="Internal server error: could not authenticate with ADC.",
-                )
-                return
+            return
 
         async def forward_twilio_to_va():
             """Receives messages from Twilio and forwards them to the Virtual Agent."""
             nonlocal stream_sid
-            nonlocal ratecv_state_to_va
             nonlocal session_id
             nonlocal project_id
             nonlocal va_ws
@@ -442,34 +424,22 @@ async def websocket_endpoint(websocket: WebSocket):
                             f"{kickstart_message}"
                         )
                     else:
-                        logger.warning(f"Malformed start event from Twilio: {data}")
+                        logger.warning(
+                            f"Malformed start event from Twilio (keys: {sorted(data)})"
+                        )
 
                 elif event_type == "media":
                     if "media" in data and "payload" in data["media"]:
                         payload = data["media"]["payload"]
-                        audio_chunk = base64.b64decode(payload)
                         logger.debug(
-                            f"Received {len(audio_chunk)} bytes of audio from Twilio. "
-                            f"Sending to VA."
+                            "Received audio payload from Twilio. Sending to VA."
                         )
-
-                        linear_audio = audioop.ulaw2lin(audio_chunk, 2)
-                        resampled_linear_audio, ratecv_state_to_va = audioop.ratecv(
-                            linear_audio,
-                            2,
-                            1,
-                            TWILIO_AUDIO_SAMPLING_RATE,
-                            AGENT_AUDIO_SAMPLING_RATE,
-                            ratecv_state_to_va,
-                        )
-
-                        base64_pcm_payload = base64.b64encode(
-                            resampled_linear_audio
-                        ).decode("utf-8")
-                        va_input = {"realtimeInput": {"audio": base64_pcm_payload}}
+                        va_input = {"realtimeInput": {"audio": payload}}
                         await va_ws.send(json.dumps(va_input))
                     else:
-                        logger.warning(f"Malformed media event from Twilio: {data}")
+                        logger.warning(
+                            f"Malformed media event from Twilio (keys: {sorted(data)})"
+                        )
 
                 elif event_type == "stop":
                     logger.info(f"Twilio Stop message: {data}. Closing connections.")
@@ -479,16 +449,16 @@ async def websocket_endpoint(websocket: WebSocket):
                     logger.info(f"Twilio Mark message: {data}")
 
                 elif event_type == "dtmf":
-                    digit = data["dtmf"]["digit"]
-                    logger.info(f"Received DTMF digit: {digit}")
+                    logger.info("Received DTMF digit.")
+                    log_content(logger, "DTMF digit: %s", data["dtmf"]["digit"])
 
                 else:
                     logger.warning(
-                        f"Unknown event type from Twilio: {event_type}, data: {data}"
+                        f"Unknown event type from Twilio: {event_type} "
+                        f"(keys: {sorted(data)})"
                     )
 
         async def forward_va_to_twilio():
-            nonlocal ratecv_state_to_twilio
             """Receives messages from the Virtual Agent and forwards them to Twilio."""
             await va_ws_ready.wait()
             logger.info(
@@ -496,11 +466,10 @@ async def websocket_endpoint(websocket: WebSocket):
             )
             while True:
                 va_response = await va_ws.recv()
-                logger.debug(f"<- Received from virtual agent: {va_response}")
+                log_content(logger, "<- Received from virtual agent: %s", va_response)
                 va_data = json.loads(va_response)
                 if "sessionOutput" in va_data:
                     if "audio" in va_data["sessionOutput"]:
-                        va_audio = base64.b64decode(va_data["sessionOutput"]["audio"])
                         if not stream_sid:
                             logger.warning(
                                 "No stream_sid available yet. "
@@ -508,26 +477,20 @@ async def websocket_endpoint(websocket: WebSocket):
                             )
                             continue
 
-                        pcm_8khz_data, ratecv_state_to_twilio = audioop.ratecv(
-                            va_audio,
-                            2,
-                            1,
-                            AGENT_AUDIO_SAMPLING_RATE,
-                            TWILIO_AUDIO_SAMPLING_RATE,
-                            ratecv_state_to_twilio,
-                        )
-                        mulaw_audio = audioop.lin2ulaw(pcm_8khz_data, 2)
-
-                        encoded_va_audio = base64.b64encode(mulaw_audio).decode("utf-8")
                         response_media_message = {
                             "event": "media",
                             "streamSid": stream_sid,
-                            "media": {"payload": encoded_va_audio, "track": "outbound"},
+                            "media": {
+                                "payload": va_data["sessionOutput"]["audio"],
+                                "track": "outbound",
+                            },
                         }
                         await websocket.send_text(json.dumps(response_media_message))
                     else:
-                        logger.debug(
-                            f"Invalid or unknown sessionOutput from VA: {va_data}"
+                        log_content(
+                            logger,
+                            "Invalid or unknown sessionOutput from VA: %s",
+                            va_data,
                         )
                 elif "interruptionSignal" in va_data:
                     # The agent's audio was interrupted (user barge-in or a new
@@ -548,7 +511,8 @@ async def websocket_endpoint(websocket: WebSocket):
                             f"stream_sid is known. Nothing to clear."
                         )
                 elif "recognitionResult" in va_data:
-                    logger.debug(
+                    log_content(
+                        logger,
                         "<- User transcript: %s",
                         va_data["recognitionResult"].get("transcript", ""),
                     )
@@ -558,7 +522,9 @@ async def websocket_endpoint(websocket: WebSocket):
                     await websocket.close()
                     break
                 else:
-                    logger.debug(f"Invalid or unknown message from VA: {va_data}")
+                    log_content(
+                        logger, "Invalid or unknown message from VA: %s", va_data
+                    )
 
         # Run both tasks concurrently
         twilio_task = asyncio.create_task(forward_twilio_to_va())
