@@ -22,3 +22,4 @@ google-cloud-secret-manager
 google-cloud-firestore
 gunicorn
 python-multipart
+aiohttp
