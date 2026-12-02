@@ -65,6 +65,10 @@ NUMBERS_COLLECTION_ID="ces-twilio-adapter-mappings"
 SESSIONS_COLLECTION_ID="ces-twilio-adapter-sessions"
 # SESSION_IDLE_TIMEOUT_SECONDS=3300
 
+# LOGGING (see "Logging & Customer Data" section)
+# LOG_LEVEL=INFO
+# LOG_CONVERSATION_CONTENT=false  # development only, never in production
+
 # GENERALLY UNCHANGED
 SERVICE_NAME=ces-twilio-adapter
 SERVICE_ACCOUNT=ces-twilio-adapter@${PROJECT_ID}.iam.gserviceaccount.com
@@ -358,6 +362,20 @@ Voice calls get a new agent session per call. Messaging (`/incoming-message`) ha
     gcloud firestore indexes fields update last_activity --collection-group=ces-twilio-adapter-sessions --disable-indexes
     ```
 *   **Local development:** if `SESSIONS_COLLECTION_ID` is unset, sessions are kept in memory. This is not suitable for production, as state is not shared across instances or restarts.
+
+## Logging & Customer Data
+
+Logs are written to stderr and collected by Cloud Logging. By default, they contain no conversation content:
+
+*   **Conversation content** (customer messages, agent replies, raw agent payloads and voice transcripts, DTMF digits) is never logged. Only metadata is logged, e.g. message length or `outputs=2, text_outputs=1, text_chars=143, end_session=False`.
+*   **Customer phone numbers** are always partially masked, e.g. `whatsapp:+33*******78`. Use the session ID and Twilio SIDs (e.g. CallSid) to correlate logs.
+
+| Variable | Default | Description |
+|---|---|---|
+| `LOG_LEVEL` | `INFO` | Root log level (`DEBUG`, `INFO`, `WARNING`, `ERROR`). |
+| `LOG_CONVERSATION_CONTENT` | `false` | If `true`, conversation content is logged at `DEBUG` level (requires `LOG_LEVEL=DEBUG`). **For development / troubleshooting only: never enable it in production.** |
+
+Note that the CES app and Twilio keep their own conversation records and logs (e.g. CES conversation history and its redaction settings, Twilio message logs), which are not controlled by these settings.
 
 ## Important Notes
 

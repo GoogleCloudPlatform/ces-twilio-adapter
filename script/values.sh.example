@@ -38,3 +38,10 @@ SESSIONS_COLLECTION_ID="ces-twilio-adapter-sessions"
 # Start a new agent session after this many seconds without a message.
 # Max 3600: CES drops session context after 60 minutes. Defaults to 3300.
 # SESSION_IDLE_TIMEOUT_SECONDS=3300
+
+# LOGGING (see "Logging & Customer Data" section in README.md)
+# Root log level. Defaults to INFO.
+# LOG_LEVEL=INFO
+# Log conversation content (messages, replies, transcripts, DTMF) at DEBUG
+# level. Development only: NEVER enable in production. Defaults to false.
+# LOG_CONVERSATION_CONTENT=false

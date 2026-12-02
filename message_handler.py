@@ -28,6 +28,12 @@ from twilio.request_validator import RequestValidator
 from twilio.rest import Client
 from twilio.twiml.messaging_response import MessagingResponse
 
+from log_utils import (
+    describe_ces_error,
+    describe_va_response,
+    log_content,
+    mask_phone,
+)
 from phone_number_mapping import get_agent_for_phone_number_async
 from secrets_utils import get_virtual_agent_token_async
 from session_store import conversation_key, get_session_store, new_session_id
@@ -129,6 +135,7 @@ async def _forward_message_to_va(
         }
 
     logger.info(f"Forwarding message for session {session_id} to VA at {url}")
+    log_content(logger, "User message for session %s: %r", session_id, message_body)
     try:
         http_session = get_http_session()
         async with http_session.post(url, headers=headers, json=body) as response:
@@ -136,7 +143,13 @@ async def _forward_message_to_va(
                 response_json = await response.json()
                 logger.info(
                     f"Successfully forwarded message for session {session_id}. "
-                    f"VA response: {response_json}"
+                    f"VA response: {describe_va_response(response_json)}"
+                )
+                log_content(
+                    logger,
+                    "VA response for session %s: %s",
+                    session_id,
+                    response_json,
                 )
                 return response_json
             else:
@@ -146,7 +159,14 @@ async def _forward_message_to_va(
                     raise SessionAlreadyEndedError(session_id)
                 logger.error(
                     f"Error forwarding message for session {session_id}. "
-                    f"Status: {response.status}, Response: {error_text}"
+                    f"Status: {response.status}, "
+                    f"Error: {describe_ces_error(error_text)}"
+                )
+                log_content(
+                    logger,
+                    "VA error body for session %s: %s",
+                    session_id,
+                    error_text,
                 )
                 return None
     except SessionAlreadyEndedError:
@@ -175,18 +195,19 @@ async def _run_with_session(
     """
     store = get_session_store()
     key = conversation_key(agent_id, from_number)
+    masked_from = mask_phone(from_number)
     try:
         lease = await store.acquire(key, agent_id)
         session_id = lease.session_id
         logger.info(
             f"Using {'new' if lease.is_new else 'existing'} session {session_id} "
-            f"for message from {from_number}."
+            f"for message from {masked_from}."
         )
     except Exception as e:
         store, session_id = None, new_session_id()
         logger.error(
             f"Session store unavailable ({e}); using one-off session {session_id} "
-            f"for message from {from_number}.",
+            f"for message from {masked_from}.",
             exc_info=True,
         )
 
@@ -208,7 +229,7 @@ async def _run_with_session(
                 f"session {session_id}.",
                 exc_info=True,
             )
-        logger.info(f"Retrying message from {from_number} on new session {session_id}.")
+        logger.info(f"Retrying message from {masked_from} on new session {session_id}.")
         try:
             va_response = await _forward_message_to_va(
                 session_id=session_id, agent_id=agent_id, **forward_kwargs
@@ -219,7 +240,7 @@ async def _run_with_session(
 
     if store and _has_end_session(va_response):
         logger.info(
-            f"Agent ended session {session_id}; the next message from {from_number} "
+            f"Agent ended session {session_id}; the next message from {masked_from} "
             f"will start a new session."
         )
         try:
@@ -268,7 +289,10 @@ async def process_incoming_message(
             detail="'Body' parameter is missing.",
         )
 
-    logger.info(f"Message received from {from_number} to {to_number}. Forwarding.")
+    logger.info(
+        f"Message received from {mask_phone(from_number)} to {to_number} "
+        f"({len(message_body)} chars). Forwarding to agent."
+    )
 
     # Asynchronously forward the message to the virtual agent and send a reply.
     # We do this in a background task so we can immediately return a 200 OK to Twilio.
@@ -309,7 +333,14 @@ async def process_incoming_message(
                     )
                     if reply_text:
                         logger.info(
-                            f"Sending reply from VA to {from_number}: '{reply_text}'"
+                            f"Sending reply from VA to {mask_phone(from_number)} "
+                            f"for session {session_id} ({len(reply_text)} chars)."
+                        )
+                        log_content(
+                            logger,
+                            "Reply text for session %s: %r",
+                            session_id,
+                            reply_text,
                         )
                         try:
                             loop = asyncio.get_running_loop()
@@ -319,16 +350,19 @@ async def process_incoming_message(
                                     to=from_number, from_=to_number, body=reply_text
                                 ),
                             )
-                            logger.info(f"Successfully sent reply to {from_number}")
+                            logger.info(
+                                f"Successfully sent reply to {mask_phone(from_number)}"
+                            )
                         except Exception as e:
                             logger.error(
-                                f"Failed to send Twilio SMS to {from_number}: {e}",
+                                f"Failed to send Twilio SMS to "
+                                f"{mask_phone(from_number)}: {e}",
                                 exc_info=True,
                             )
                     else:
                         logger.warning(
                             f"No text found in VA response for session {session_id}: "
-                            f"{va_response}"
+                            f"{describe_va_response(va_response)}"
                         )
                 else:
                     logger.warning(
@@ -338,7 +372,8 @@ async def process_incoming_message(
             asyncio.create_task(forward_and_reply())
     except Exception as e:
         logger.error(
-            f"Failed to create task to forward message from {from_number}: {e}",
+            f"Failed to create task to forward message from "
+            f"{mask_phone(from_number)}: {e}",
             exc_info=True,
         )
 

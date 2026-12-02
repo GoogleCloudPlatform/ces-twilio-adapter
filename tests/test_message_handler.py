@@ -14,6 +14,7 @@
 
 import asyncio
 import json
+import logging
 from datetime import timedelta
 
 import pytest
@@ -383,3 +384,63 @@ async def test_process_incoming_message_picks_first_text_and_passes_deployment(
         assert client.sent == [{"to": FROM, "from_": TO, "body": expected_reply}]
     else:
         assert client.sent == []
+
+
+# --- PII masking and content logging ---
+
+
+async def _run_incoming_message(monkeypatch, store, body):
+    async def fake_agent_lookup(to_number):
+        return {"agent_id": AGENT}
+
+    async def fake_token():
+        return "token"
+
+    fake_session = _FakeHttpSession(
+        {"outputs": [{"text": "Hello back!", "turnIndex": 1}, {"turnCompleted": True}]}
+    )
+    monkeypatch.setattr(message_handler, "get_http_session", lambda: fake_session)
+    monkeypatch.setattr(
+        message_handler, "validate_twilio_signature", lambda *args: True
+    )
+    monkeypatch.setattr(
+        message_handler, "get_agent_for_phone_number_async", fake_agent_lookup
+    )
+    monkeypatch.setattr(message_handler, "get_virtual_agent_token_async", fake_token)
+    client = _FakeTwilioClient()
+    request = _FakeRequest(
+        {"From": "whatsapp:+15550100078", "To": "whatsapp:+15550100099", "Body": body}
+    )
+    await message_handler.process_incoming_message(request, None, client)
+    for _ in range(50):
+        if client.sent:
+            break
+        await asyncio.sleep(0.01)
+    return client
+
+
+@pytest.mark.asyncio
+async def test_logs_contain_no_customer_data(monkeypatch, store, caplog):
+    monkeypatch.delenv("LOG_CONVERSATION_CONTENT", raising=False)
+    caplog.set_level(logging.DEBUG)
+    body = "My secret account ID is ACC-98765"
+    client = await _run_incoming_message(monkeypatch, store, body)
+
+    assert client.sent and client.sent[0]["body"] == "Hello back!"
+    assert body not in caplog.text
+    assert "Hello back!" not in caplog.text
+    assert "550100078" not in caplog.text
+    assert "whatsapp:+15*******78" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_logs_contain_content_when_enabled(monkeypatch, store, caplog):
+    monkeypatch.setenv("LOG_CONVERSATION_CONTENT", "true")
+    caplog.set_level(logging.DEBUG)
+    body = "My secret account ID is ACC-98765"
+    await _run_incoming_message(monkeypatch, store, body)
+
+    assert body in caplog.text
+    assert "Hello back!" in caplog.text
+    # Phone numbers stay masked even when content logging is enabled.
+    assert "550100078" not in caplog.text
