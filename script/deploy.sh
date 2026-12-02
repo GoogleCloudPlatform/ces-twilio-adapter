@@ -24,6 +24,7 @@ gcloud run deploy $SERVICE_NAME \
     --memory=1Gi \
     --min-instances=1 \
     --max-instances=10 \
+    --no-cpu-throttling \
     --service-account=$SERVICE_ACCOUNT \
     --allow-unauthenticated \
     --project=$PROJECT_ID  \

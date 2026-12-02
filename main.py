@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import uuid
+from contextlib import asynccontextmanager
 
 import websockets
 from dotenv import load_dotenv
@@ -37,7 +38,12 @@ from twilio.rest import Client
 from twilio.twiml.voice_response import Connect, VoiceResponse
 from websockets.protocol import State as WebsocketProtocolState
 
-from message_handler import process_incoming_message
+from message_handler import (
+    close_http_session,
+    get_http_session,
+    process_incoming_message,
+    warm_up_twilio_client,
+)
 from phone_number_mapping import get_agent_for_phone_number_async
 from secrets_utils import flush_token_cache, get_virtual_agent_token_async
 from twilio_utils import validate_twilio_signature
@@ -81,8 +87,20 @@ client = Client(TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN)
 AUDIO_SAMPLING_RATE = 8000
 AUDIO_ENCODING = "MULAW"
 
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    """Opens backend connections so the first message does not pay for them."""
+    get_http_session()
+    warm_up_twilio_client(client)
+    try:
+        yield
+    finally:
+        await close_http_session()
+
+
 # Initialize the app
-app = FastAPI()
+app = FastAPI(lifespan=lifespan)
 
 
 def build_virtual_agent_endpoint(
@@ -150,12 +168,6 @@ def get_config_message(session_id: str, deployment_id: str | None = None) -> dic
     if deployment_id:
         config_message["config"]["deployment"] = deployment_id
     return config_message
-
-
-# @app.on_event("startup")
-# async def startup_event():
-#     # placeholder: use this for any application startup logic
-#     pass
 
 
 # This endpoint handles incoming calls from Twilio
@@ -387,11 +399,7 @@ async def websocket_endpoint(websocket: WebSocket):
 
                         # Send initial welcome event (aligned with ces-genesys-adapter)
                         kickstart_message = {
-                            "realtimeInput": {
-                                "event": {
-                                    "event": "session_start"
-                                }
-                            }
+                            "realtimeInput": {"event": {"event": "session_start"}}
                         }
                         logger.info(
                             f"Sending initial welcome event to virtual agent: "

@@ -14,8 +14,8 @@
 
 import asyncio
 
-import aiohttp
 import pytest
+from twilio.rest import Client
 
 import message_handler
 
@@ -42,19 +42,14 @@ class _FakeResponse:
 
 
 class _FakeHttpSession:
-    """Replaces aiohttp.ClientSession; records posted JSON bodies."""
+    """Replaces the shared aiohttp.ClientSession; records posted requests."""
 
-    bodies: list[dict] = []
-    payload = REPLY
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *exc):
-        return False
+    def __init__(self, payload=REPLY):
+        self.payload = payload
+        self.calls: list[tuple[str, dict]] = []
 
     def post(self, url, headers, json):
-        self.bodies.append(json)
+        self.calls.append((url, json))
         return _FakeResponse(self.payload)
 
 
@@ -78,11 +73,49 @@ class _FakeTwilioClient:
 
 
 @pytest.mark.asyncio
+async def test_http_session_is_reused_until_closed():
+    await message_handler.close_http_session()
+    first = message_handler.get_http_session()
+    assert message_handler.get_http_session() is first
+    await message_handler.close_http_session()
+    assert first.closed
+    second = message_handler.get_http_session()
+    assert second is not first and not second.closed
+    await message_handler.close_http_session()
+
+
+@pytest.mark.asyncio
+async def test_forward_reuses_shared_http_session(monkeypatch):
+    fake_session = _FakeHttpSession()
+    monkeypatch.setattr(message_handler, "get_http_session", lambda: fake_session)
+
+    for text in ("First", "Second"):
+        response = await message_handler._forward_message_to_va(
+            session_id="s1",
+            agent_id=AGENT,
+            message_body=text,
+            auth_token="token",
+            environment="prod",
+        )
+        assert response == REPLY
+
+    assert [body for _, body in fake_session.calls] == [
+        {"inputs": [{"text": "First"}]},
+        {"inputs": [{"text": "Second"}]},
+    ]
+
+
+def test_warm_up_twilio_client_loads_messages_api():
+    client = Client("AC" + "0" * 32, "token")
+    message_handler.warm_up_twilio_client(client)
+    assert client.api.v2010.account.messages is not None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("deployment_id", [DEPLOYMENT, None])
 async def test_forward_sends_deployment_config(monkeypatch, deployment_id):
-    _FakeHttpSession.bodies = []
-    _FakeHttpSession.payload = REPLY
-    monkeypatch.setattr(aiohttp, "ClientSession", _FakeHttpSession)
+    fake_session = _FakeHttpSession(REPLY)
+    monkeypatch.setattr(message_handler, "get_http_session", lambda: fake_session)
 
     response = await message_handler._forward_message_to_va(
         session_id="s1",
@@ -94,7 +127,7 @@ async def test_forward_sends_deployment_config(monkeypatch, deployment_id):
     )
 
     assert response == REPLY
-    (body,) = _FakeHttpSession.bodies
+    ((_, body),) = fake_session.calls
     assert body["inputs"] == [{"text": "Hi"}]
     if deployment_id:
         assert body["config"] == {
@@ -119,9 +152,8 @@ async def test_forward_sends_deployment_config(monkeypatch, deployment_id):
 async def test_process_incoming_message_picks_first_text_and_passes_deployment(
     monkeypatch, outputs, expected_reply
 ):
-    _FakeHttpSession.bodies = []
-    _FakeHttpSession.payload = {"outputs": outputs}
-    monkeypatch.setattr(aiohttp, "ClientSession", _FakeHttpSession)
+    fake_session = _FakeHttpSession({"outputs": outputs})
+    monkeypatch.setattr(message_handler, "get_http_session", lambda: fake_session)
     monkeypatch.setattr(
         message_handler, "validate_twilio_signature", lambda *args: True
     )
@@ -143,7 +175,7 @@ async def test_process_incoming_message_picks_first_text_and_passes_deployment(
     for _ in range(20):
         await asyncio.sleep(0.01)
 
-    (body,) = _FakeHttpSession.bodies
+    ((_, body),) = fake_session.calls
     assert body["config"]["deployment"] == DEPLOYMENT
     if expected_reply:
         assert client.sent == [{"to": FROM, "from_": TO, "body": expected_reply}]
