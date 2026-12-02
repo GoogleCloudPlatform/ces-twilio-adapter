@@ -61,6 +61,10 @@ NUMBERS_COLLECTION_ID="ces-twilio-adapter-mappings"
 # 2. Local JSON file (for development/testing)
 # NUMBERS_CONFIG_FILE="number_mappings.json"
 
+# MESSAGING SESSION STORE (see "Messaging Sessions" section)
+SESSIONS_COLLECTION_ID="ces-twilio-adapter-sessions"
+# SESSION_IDLE_TIMEOUT_SECONDS=3300
+
 # LOGGING (see "Logging & Customer Data" section)
 # LOG_LEVEL=INFO
 # LOG_CONVERSATION_CONTENT=false  # development only, never in production
@@ -78,6 +82,7 @@ TIMEOUT=60m
 *   `AUTH_TOKEN_SECRET_PATH`: Update the project ID in this path. The secret name can be changed, but it must match the secret you create.
 *   `TWILIO_AUTH_TOKEN_PATH`: Update the project ID in this path. The secret name can be changed, but it must match the secret you create.
 *   `NUMBERS_COLLECTION_ID` / `NUMBERS_CONFIG_FILE`: Set one of these to define your phone number to agent mapping source. Comment out the one you are not using.
+*   `SESSIONS_COLLECTION_ID`: The Firestore collection used to track messaging sessions (required for `/incoming-message` in production). It is created automatically; `deploy.sh` configures its TTL policy.
 
 ### 3. Phone Number to Agent Mapping
 
@@ -225,8 +230,8 @@ To enable this method, you set the `AUTH_TOKEN_SECRET_PATH` environment variable
 
 Before the first deployment, you must manually grant the service account the necessary IAM roles to access project resources. The `deploy.sh` script does **not** handle these permissions, so granting them explicitly ensures the service has the required access from the start.
 
-1.  **Grant Firestore Access:** Allows the service to read the phone number-to-agent mappings.
-    **Note:** This permission is only required if you are using Firestore for phone number mapping (i.e., `NUMBERS_COLLECTION_ID` is set in `script/values.sh`).
+1.  **Grant Firestore Access:** Allows the service to read the phone number-to-agent mappings and to read/write messaging session records.
+    **Note:** This permission is required if you use `/incoming-message` (i.e., `SESSIONS_COLLECTION_ID` is set) or Firestore for phone number mapping (i.e., `NUMBERS_COLLECTION_ID` is set) in `script/values.sh`.
     ```bash
     gcloud projects add-iam-policy-binding $(gcloud config get-value project) \
         --member="serviceAccount:$(bash -c 'source script/values.sh && echo $SERVICE_ACCOUNT')" \
@@ -336,6 +341,28 @@ For faster development cycles, you can run the server locally and expose it to t
 
 You can now call your Twilio number, and the request will be forwarded to your local machine for debugging.
 
+## Messaging Sessions
+
+Voice calls get a new agent session per call. Messaging (`/incoming-message`) has no call boundary, so the adapter tracks the active agent session of each conversation (agent + sender) in Firestore (`SESSIONS_COLLECTION_ID`):
+
+| Event | Behaviour |
+|---|---|
+| First message, or no message for `SESSION_IDLE_TIMEOUT_SECONDS` (default 3300 = 55 min) | A new agent session is started. |
+| Message within the idle timeout | The current session is reused (the agent keeps the conversation context). |
+| The agent ends the session (e.g. `end_session` tool) | The record is released; the next message starts a new session. |
+| CES reports `SESSION_ALREADY_ENDED` | The session is replaced and the message is retried once. |
+| Firestore is unavailable | A one-off session is used so the user still gets a reply (an error is logged). |
+
+*   **Why the idle timeout must stay below 60 minutes:** CES keeps session context for 60 minutes after the last turn. A message sent after that is answered without context, and its turns are not persisted to conversation history / Insights. Values above 3600 are capped.
+*   **Records:** one document per conversation, with ID `sha256(agent_id|from_number)` (no phone number is stored) and fields `session_id`, `agent_id`, `last_activity` and `expire_at`.
+*   **Cleanup:** `deploy.sh` enables a Firestore TTL policy on `expire_at` (idle timeout + 1 hour), so stale records are deleted automatically (typically within 24 hours of expiry), and exempts the timestamp fields from indexing. The equivalent manual commands are:
+    ```bash
+    gcloud firestore fields ttls update expire_at --collection-group=ces-twilio-adapter-sessions --enable-ttl
+    gcloud firestore indexes fields update expire_at --collection-group=ces-twilio-adapter-sessions --disable-indexes
+    gcloud firestore indexes fields update last_activity --collection-group=ces-twilio-adapter-sessions --disable-indexes
+    ```
+*   **Local development:** if `SESSIONS_COLLECTION_ID` is unset, sessions are kept in memory. This is not suitable for production, as state is not shared across instances or restarts.
+
 ## Logging & Customer Data
 
 Logs are written to stderr and collected by Cloud Logging. By default, they contain no conversation content:
@@ -355,7 +382,7 @@ Note that the CES app and Twilio keep their own conversation records and logs (e
 *   **Token Expiration (Override Method):** If you are using the Secret Manager override for authentication, remember that the access token expires (typically after 1 hour). For a production deployment, you will need to periodically run the `gcloud secrets versions add ...` command to update the secret with a fresh token. A more robust, long-term solution would involve a mechanism to programmatically refresh and update the token.
 *   **Service Hostname:** The application needs to know its own public hostname to correctly configure Twilio TwiML responses. This creates a small circular dependency during the first deployment, which is why you must deploy, update the hostname in `script/values.sh`, and then redeploy.
 *   **Permissions:** The service account used by Cloud Run (`ces-twilio-adapter@${PROJECT_ID}.iam.gserviceaccount.com` by default) requires specific IAM roles to function correctly:
-    *   **Firestore Access (Conditional):** It needs the `Cloud Datastore User` role (`roles/datastore.user`) only if you are using Firestore for number mapping.
+    *   **Firestore Access (Conditional):** It needs the `Cloud Datastore User` role (`roles/datastore.user`) if you use messaging (session store) or Firestore for number mapping.
     *   **Agent Token Secret Access (Conditional):** It needs the `Secret Manager Secret Accessor` role (`roles/secretmanager.secretAccessor`) for the Agent Auth Token secret only if you are using the Secret Manager override method for authentication.
     *   **Twilio Token Secret Access (Required):** It always needs the `Secret Manager Secret Accessor` role (`roles/secretmanager.secretAccessor`) for the Twilio Auth Token secret to validate incoming requests.
     
