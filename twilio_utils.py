@@ -27,8 +27,11 @@ def validate_twilio_signature(
     url: str, params: Mapping, signature: str | None, validator: RequestValidator
 ) -> bool:
     """Validates a Twilio request signature."""
-    # force url to appear as https or wss because Cloud Run sees http / ws
-    url = url.replace("http:", "https:").replace("ws:", "wss:")
+    # force url scheme to appear as https or wss because Cloud Run sees http / ws
+    if url.startswith("http:"):
+        url = "https:" + url[len("http:") :]
+    elif url.startswith("ws:"):
+        url = "wss:" + url[len("ws:") :]
     is_valid = validator.validate(url, params, signature)
     if not is_valid:
         logger.warning(f"Twilio signature validation failed for url: {url}")

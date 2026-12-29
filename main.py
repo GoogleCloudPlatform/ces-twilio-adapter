@@ -18,6 +18,7 @@ import logging
 import os
 import uuid
 from contextlib import asynccontextmanager
+from urllib.parse import urlparse
 
 import websockets
 from dotenv import load_dotenv
@@ -348,6 +349,18 @@ async def websocket_endpoint(websocket: WebSocket):
                         virtual_agent_url = data["start"]["customParameters"].get(
                             "virtual_agent_endpoint"
                         )
+                        parsed_va = urlparse(virtual_agent_url or "")
+                        va_host = (parsed_va.hostname or "").lower()
+                        if (
+                            parsed_va.scheme != "wss"
+                            or not va_host.endswith(".googleapis.com")
+                            or parsed_va.username is not None
+                            or parsed_va.password is not None
+                        ):
+                            logger.error(
+                                f"Rejected disallowed virtual_agent_endpoint: {virtual_agent_url}"
+                            )
+                            break
                         project_id = get_project_id_from_session_id(session_id)
                         logger.info(
                             f"Twilio Start. Stream SID: {stream_sid}, Call SID: "
